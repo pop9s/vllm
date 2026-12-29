@@ -4474,6 +4474,87 @@ def test_prefix_cache_stats_disabled():
     assert manager.prefix_cache_stats is None
 
 
+@pytest.mark.parametrize("events", [False, True])
+def test_prefix_cache_version_tracks_lookup_changes(events):
+    pool = BlockPool(
+        2, enable_caching=True, hash_block_size=2, enable_kv_cache_events=events
+    )
+    req = make_request("0", [0, 1], 2, sha256)
+    key = req.block_hashes[0]
+    blocks = pool.get_new_blocks(1)
+    assert pool.get_cached_block(key, [0]) is None
+    version = pool.prefix_cache_version
+    pool.cache_full_blocks(req, blocks, 0, 1, 2, 0)
+    assert pool.prefix_cache_version > version
+    assert pool.get_cached_block(key, [0]) == blocks
+
+    version = pool.prefix_cache_version
+    assert bool(pool.take_events()) == events
+    pool.free_blocks(blocks)
+    pool.touch(blocks)
+    assert not pool.reset_prefix_cache()
+    assert pool.prefix_cache_version == version
+
+    pool.free_blocks(blocks)
+    pool.get_new_blocks(1)  # Reusing the only block evicts the key.
+    assert pool.get_cached_block(key, [0]) is None
+    assert pool.prefix_cache_version > version
+
+
+def test_prefix_cache_version_tracks_moves_without_events():
+    pool = BlockPool(
+        3, enable_caching=True, hash_block_size=2, enable_kv_cache_events=True
+    )
+    req = make_request("0", [0, 1], 2, sha256)
+    src, dst = pool.get_new_blocks(2)
+    pool.cache_partial_block(req, src, 2, 0, 4)
+    pool.take_events()
+    version = pool.prefix_cache_version
+    pool.cache_partial_block(req, src, 2, 0, 4)
+    pool.evict_blocks({dst.block_id})
+    assert pool.prefix_cache_version == version
+
+    pool.move_block_hashes(src, dst)
+    assert pool.get_cached_block(req.block_hashes[0], [0]) == [dst]
+    assert pool.take_events() == []
+    assert pool.prefix_cache_version > version
+
+
+def test_prefix_cache_change_log():
+    pool = BlockPool(3, enable_caching=True, hash_block_size=2)
+    req = make_request("0", [0, 1, 2, 3], 2, sha256)
+    first, second = pool.get_new_blocks(2)
+    version = pool.prefix_cache_version
+    pool.cache_full_blocks(req, [first], 0, 1, 4, 0)
+    assert pool.get_prefix_cache_changes_since(version) is None  # Off by default.
+
+    pool.set_prefix_cache_change_log_size(2)
+    start = pool.prefix_cache_version
+    pool.cache_partial_block(req, first, 2, 0, 4)
+    after_partial = pool.prefix_cache_version
+    pool.cache_full_blocks(req, [second], 0, 1, 4, 1)
+    partial, full = req.block_hashes
+    partial_key = make_block_hash_with_group_id(partial, 0)
+    second_key = make_block_hash_with_group_id(full, 1)
+    assert pool.get_prefix_cache_changes_since(after_partial) == {second_key}
+    assert pool.get_prefix_cache_changes_since(start) == {partial_key, second_key}
+
+    before_eviction = pool.prefix_cache_version
+    pool.evict_blocks({first.block_id})
+    assert pool.get_prefix_cache_changes_since(start) is None  # History expired.
+    assert pool.get_prefix_cache_changes_since(before_eviction) == {
+        make_block_hash_with_group_id(full, 0),
+        partial_key,
+    }
+
+    pool.free_blocks([first, second])
+    before_reset = pool.prefix_cache_version
+    assert pool.reset_prefix_cache()
+    assert pool.prefix_cache_version > before_reset
+    assert pool.get_prefix_cache_changes_since(before_reset) is None
+    assert pool.get_prefix_cache_changes_since(pool.prefix_cache_version) == set()
+
+
 def test_maybe_evict_cached_block():
     pool = BlockPool(num_gpu_blocks=4, enable_caching=True, hash_block_size=16)
     block_hash0 = make_block_hash_with_group_id(BlockHash(b"10"), 1000)

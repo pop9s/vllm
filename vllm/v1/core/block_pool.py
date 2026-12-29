@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import weakref
+from collections import deque
 from collections.abc import Callable, Iterable, Sequence
+from itertools import islice
 from operator import attrgetter
 from typing import Any
 
@@ -159,6 +161,8 @@ class BlockPool:
             self.blocks
         )
         self.cached_block_hashes_by_block: dict[int, set[BlockHashWithGroupId]] = {}
+        self._prefix_cache_version = 0
+        self._prefix_cache_changes: deque[BlockHashWithGroupId] | None = None
         # Physical blocks whose cached KV/state contents are populated by the
         # current step (via CoW or forward()) and therefore not yet materialized
         # on device before this step's forward pass starts.
@@ -177,6 +181,36 @@ class BlockPool:
         # Callbacks for blocks released with ``unpin_blocks`` whose contents
         # are still being read until the pool reuses them.
         self._reuse_watchers: dict[int, Callable[[KVCacheBlock], None]] = {}
+
+    @property
+    def prefix_cache_version(self) -> int:
+        """Monotonic version of this pool's `get_cached_block` mappings.
+
+        Advances on insertion, removal and successful reset, independently
+        of KV events. Multiple blocks can share a key, so a change need not
+        affect the first block returned.
+        """
+        return self._prefix_cache_version
+
+    def set_prefix_cache_change_log_size(self, size: int) -> None:
+        """Start a fresh log of up to `size` changes. Zero disables it (default)."""
+        self._prefix_cache_changes = deque(maxlen=size) if size else None
+
+    def get_prefix_cache_changes_since(
+        self, version: int
+    ) -> set[BlockHashWithGroupId] | None:
+        """Return keys touched since `version` without consuming the log.
+
+        Return `None` if the history is incomplete, including after a reset.
+        """
+        count = self._prefix_cache_version - version
+        if count == 0:
+            return set()
+        changes = self._prefix_cache_changes
+        # One key per version, newest last. A reset clears the entire suffix.
+        if changes is None or not 0 < count <= len(changes):
+            return None
+        return set(islice(reversed(changes), count))
 
     def get_cached_block(
         self, block_hash: BlockHash, kv_cache_group_ids: list[int]
@@ -640,6 +674,9 @@ class BlockPool:
                 is not None
             ):
                 removed_hashes.append(block_hash)
+                self._prefix_cache_version += 1
+                if self._prefix_cache_changes is not None:
+                    self._prefix_cache_changes.append(block_hash)
         block.reset_hash()
         return removed_hashes
 
@@ -679,6 +716,9 @@ class BlockPool:
                 block_hash_with_group_id
             )
         self.cached_block_hash_to_block.insert(block_hash_with_group_id, block)
+        self._prefix_cache_version += 1
+        if self._prefix_cache_changes is not None:
+            self._prefix_cache_changes.append(block_hash_with_group_id)
 
     def move_block_hashes(
         self,
@@ -916,6 +956,9 @@ class BlockPool:
         # Remove all hashes so that no new blocks will hit. Clear in place: a
         # new map created after the startup gc.freeze() would not be frozen.
         self.cached_block_hash_to_block.clear()
+        self._prefix_cache_version += 1
+        if self._prefix_cache_changes is not None:
+            self._prefix_cache_changes.clear()
         self.cached_block_hashes_by_block.clear()
         self._unmaterialized_block_ids.clear()
         if self._reuse_watchers:

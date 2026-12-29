@@ -207,6 +207,30 @@ When the head block (least recently used block) of the free queue is cached, we 
 2. Remove the block ID from the cache block.  
 3. Remove the block hash.
 
+### Tracking prefix cache changes
+
+A custom scheduler can read `pool.prefix_cache_version` on the KV cache
+manager's `block_pool` and save it alongside a prefix lookup.
+If the version and lookup inputs are unchanged, the same `get_cached_block` calls
+will return the same blocks or misses. Compare versions within each `BlockPool`
+used by the lookup. The version tracks mappings only. Block readiness and
+reference counts can change independently.
+
+Inserting or removing a mapping advances the version, including when a
+copy-on-write operation moves a key to another block. A successful reset also
+advances it. This works with KV cache events disabled and leaves the event
+queue untouched.
+
+For finer invalidation, call `pool.set_prefix_cache_change_log_size(n)` once
+when setting up the scheduler. A positive size retains the last `n` mapping
+changes. The default is zero. Calling it again discards the previous history.
+
+`pool.get_prefix_cache_changes_since(version)` returns a set of
+`BlockHashWithGroupId` keys without draining the log. Check it against **all**
+keys probed by the lookup, including misses. For example, a previously missing
+block may now extend a cached prefix. If the method returns `None` because
+history is unavailable, expired, or spans a reset, repeat the lookup.
+
 ## Example
 
 In this example, we assume the block size is 4 (each block can cache 4 tokens), and we have 10 blocks in the KV-cache manager in total.
